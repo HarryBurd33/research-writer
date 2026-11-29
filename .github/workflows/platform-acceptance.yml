@@ -2,10 +2,6 @@ name: Platform runtime acceptance
 
 on:
   pull_request:
-    paths:
-      - '.github/workflows/platform-acceptance.yml'
-      - 'skills/research-writer/scripts/**'
-      - 'evals/**'
   push:
     branches: [main]
     paths:
@@ -26,8 +22,42 @@ env:
   PYTHONDONTWRITEBYTECODE: '1'
 
 jobs:
+  select-paths:
+    name: Select platform runtime acceptance
+    if: github.event_name == 'pull_request'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 3
+    outputs:
+      applicable: ${{ steps.paths.outputs.applicable }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Select changed paths from the PR diff
+        id: paths
+        shell: bash
+        env:
+          BASE_SHA: ${{ github.event.pull_request.base.sha }}
+          HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+        run: |
+          : "${BASE_SHA:?}" "${HEAD_SHA:?}"
+          if git diff --quiet --no-ext-diff --no-renames "$BASE_SHA...$HEAD_SHA" -- \
+            ':(top,literal).github/workflows/platform-acceptance.yml' \
+            ':(top,glob)skills/research-writer/scripts/**' \
+            ':(top,glob)evals/**'; then
+            applicable=false
+          else
+            status=$?
+            if [ "$status" -ne 1 ]; then exit "$status"; fi
+            applicable=true
+          fi
+          printf 'applicable=%s\n' "$applicable" >> "$GITHUB_OUTPUT"
+
   windows:
     name: Actual native Windows worker
+    needs: select-paths
+    if: ${{ !cancelled() && (github.event_name != 'pull_request' || (needs.select-paths.result == 'success' && needs.select-paths.outputs.applicable == 'true')) }}
     runs-on: windows-latest
     timeout-minutes: 15
     defaults:
@@ -48,6 +78,8 @@ jobs:
 
   slurm:
     name: Actual disposable Slurm with accounting
+    needs: select-paths
+    if: ${{ !cancelled() && (github.event_name != 'pull_request' || (needs.select-paths.result == 'success' && needs.select-paths.outputs.applicable == 'true')) }}
     runs-on: ubuntu-24.04
     timeout-minutes: 15
     defaults:
