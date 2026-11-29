@@ -11,6 +11,7 @@ import json
 import os
 from pathlib import Path, PureWindowsPath
 import re
+import stat
 import sys
 import tempfile
 
@@ -32,9 +33,20 @@ def _invalid_constant(value):
     raise ValueError('Nonfinite JSON number: ' + value)
 
 
+def _read_regular(path):
+    path = Path(path)
+    if not stat.S_ISREG(path.stat().st_mode):
+        raise ValueError('Input must be a regular file')
+    # Nonblocking open also covers a path that was replaced after stat.
+    flags = os.O_RDONLY | getattr(os, 'O_BINARY', 0) | getattr(os, 'O_NONBLOCK', 0)
+    with os.fdopen(os.open(path, flags), 'rb') as stream:
+        if not stat.S_ISREG(os.fstat(stream.fileno()).st_mode):
+            raise ValueError('Opened input must be a regular file')
+        return stream.read(MAX_BYTES + 1)
+
+
 def _bytes(path):
-    with Path(path).open('rb') as stream:
-        raw = stream.read(MAX_BYTES + 1)
+    raw = _read_regular(path)
     if len(raw) > MAX_BYTES:
         raise ValueError('Input exceeds 10 MiB')
     return raw
@@ -123,7 +135,12 @@ def verify_support(manifest, base_directory='.'):
             error('invalid_hash', label, 'Expected SHA-256 hex')
         name = source.get('path')
         try:
-            if not isinstance(name, str) or not name or Path(name).is_absolute() or PureWindowsPath(name).drive or '..' in Path(name).parts or '..' in PureWindowsPath(name).parts:
+            if not isinstance(name, str) or not name:
+                raise ValueError('Nonempty relative artifact path required')
+            windows = PureWindowsPath(name)
+            if (Path(name).is_absolute() or windows.drive or windows.root
+                    or '..' in Path(name).parts or '..' in windows.parts
+                    or any(':' in part for part in windows.parts)):
                 raise ValueError('Relative artifact path without traversal required')
             path = (root / name).resolve()
             if not path.is_relative_to(root):

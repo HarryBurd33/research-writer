@@ -10,7 +10,6 @@ import json
 import math
 import os
 from pathlib import Path, PureWindowsPath
-import stat
 import sys
 
 MAX_BYTES = 10 * 1024 * 1024
@@ -18,21 +17,21 @@ MAX_SOURCE_BYTES = 20 * 1024 * 1024
 LIMITS = {'sources': 32, 'claims': 100, 'reviews': 500}
 PUBLICATION_STATUS = ('current', 'corrected', 'retracted', 'withdrawn', 'unknown')
 JUDGMENTS = ('supports', 'partial', 'contradicts', 'uncertain')
-_LEGACY = None
+_SUPPORT = None
 
 
-def _legacy():
-    """Load the unchanged sibling, including when imported by absolute file path."""
-    global _LEGACY
-    if _LEGACY is None:
+def _support_checker():
+    """Load the sibling support checker, including when imported by absolute file path."""
+    global _SUPPORT
+    if _SUPPORT is None:
         spec = importlib.util.spec_from_file_location(
             '_research_writer_support_integrity', Path(__file__).with_name('support_tools.py'))
         if spec is None or spec.loader is None:
             raise ImportError('Cannot load local support integrity checker')
         module = importlib.util.module_from_spec(spec)
         spec.loader.exec_module(module)
-        _LEGACY = module
-    return _LEGACY
+        _SUPPORT = module
+    return _SUPPORT
 
 
 def _strict_pairs(pairs):
@@ -49,7 +48,7 @@ def _invalid_constant(value):
 
 
 def read_json(path):
-    raw = _read_source(Path(path))
+    raw = _support_checker()._read_regular(path)
     if len(raw) > MAX_BYTES:
         raise ValueError('Manifest exceeds 10 MiB')
     return json.loads(raw.decode('utf-8'), object_pairs_hook=_strict_pairs,
@@ -95,30 +94,6 @@ def _source_path(root, name):
     if not path.is_relative_to(root):
         raise ValueError('Source resolves outside base directory')
     return path
-
-
-def _read_source(path):
-    """Read bounded regular files, rejecting FIFOs/devices before any read.
-
-    The initial stat rejects known special files. On POSIX, O_NONBLOCK also
-    prevents a regular-to-FIFO replacement from blocking open; fstat checks the
-    opened object before reading. The legacy checker subsequently reopens paths,
-    so callers must use a cooperating filesystem without concurrent replacement.
-    This is input validation, not an adversarial filesystem security sandbox.
-    """
-    if not stat.S_ISREG(path.stat().st_mode):
-        raise ValueError('Source must be a regular file')
-    flags = os.O_RDONLY | getattr(os, 'O_BINARY', 0) | getattr(os, 'O_NONBLOCK', 0)
-    descriptor = os.open(path, flags)
-    try:
-        if not stat.S_ISREG(os.fstat(descriptor).st_mode):
-            raise ValueError('Opened source must be a regular file')
-        with os.fdopen(descriptor, 'rb') as stream:
-            descriptor = None
-            return stream.read(MAX_BYTES + 1)
-    finally:
-        if descriptor is not None:
-            os.close(descriptor)
 
 
 def audit_claims(manifest, base_directory='.'):
@@ -229,17 +204,19 @@ def audit_claims(manifest, base_directory='.'):
             invalid_reviews.add(review['id'])
 
     # Enforce confinement and aggregate bytes before handing any path to the
-    # unchanged legacy checker. A failed resource/path preflight stops source IO.
+    # support checker. A failed resource/path preflight stops source IO. The
+    # support checker reopens paths, so the artifact directory must stay stable.
     try:
         root = Path(base_directory).resolve()
     except (OSError, ValueError, TypeError, RuntimeError) as exc:
         error('invalid_base_directory', 'manifest', str(exc))
         return result
+    support = _support_checker()
     total_bytes, preflight_ok = 0, True
     for source in sources:
         try:
             path = _source_path(root, source.get('path'))
-            raw = _read_source(path)
+            raw = support._read_regular(path)
             if len(raw) > MAX_BYTES:
                 raise ValueError('Source exceeds 10 MiB')
             total_bytes += len(raw)
@@ -254,11 +231,11 @@ def audit_claims(manifest, base_directory='.'):
     if preflight_ok:
         adapted = [dict(review, judgment='uncertain') if review.get('judgment') == 'partial'
                    else dict(review) for review in reviews]
-        legacy = _legacy().verify_support(
+        integrity = support.verify_support(
             {'schema_version': manifest.get('schema_version'), 'sources': sources, 'reviews': adapted}, root)
-        result['integrity_check'] = legacy
-        errors.extend(legacy['errors'])
-        valid_ids = {review['id'] for review in legacy['recorded_judgments']}
+        result['integrity_check'] = integrity
+        errors.extend(integrity['errors'])
+        valid_ids = {review['id'] for review in integrity['recorded_judgments']}
         valid_reviews = [review for review in reviews
                          if review['id'] in valid_ids and review['id'] not in invalid_reviews]
         result['record_integrity'] = 'failed' if errors else 'valid'
