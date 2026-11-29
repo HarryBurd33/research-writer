@@ -5,6 +5,7 @@ import copy
 import hashlib
 import importlib.util
 import json
+import os
 from pathlib import Path
 import subprocess
 import sys
@@ -41,6 +42,25 @@ class SupportChecks(unittest.TestCase):
 
     def verify(self, manifest=None):
         return S.verify_support(self.manifest if manifest is None else manifest, self.root)
+
+    @unittest.skipUnless(hasattr(os, 'mkfifo'), 'Requires POSIX FIFO creation')
+    def test_nonregular_manifest_and_source_are_rejected(self):
+        fifo = self.root / 'input.fifo'
+        os.mkfifo(fifo)
+        manifest = self.root / 'manifest.json'
+        self.manifest['sources'][0]['path'] = fifo.name
+        manifest.write_text(json.dumps(self.manifest), encoding='utf-8')
+        output = self.root / 'audit.json'
+        command = [sys.executable, '-B', str(SKILL / 'scripts' / 'support_tools.py'),
+                   'review-support', '--output', str(output), '--input']
+        proc = subprocess.run(command + [str(fifo)], capture_output=True, text=True, timeout=3)
+        self.assertEqual(proc.returncode, 2)
+        self.assertIn('regular file', proc.stderr)
+        self.assertFalse(output.exists())
+        proc = subprocess.run(command + [str(manifest)], capture_output=True, text=True, timeout=3)
+        self.assertEqual(proc.returncode, 2)
+        result = json.loads(output.read_text(encoding='utf-8'))
+        self.assertTrue(any('regular file' in error['detail'] for error in result['errors']))
 
     def test_valid_zero_offset_and_explicit_semantic_limit(self):
         report = self.verify()
