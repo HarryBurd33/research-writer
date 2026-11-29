@@ -2,11 +2,6 @@ name: Windows SSH acceptance
 
 on:
   pull_request:
-    paths:
-      - '.github/workflows/windows-ssh-acceptance.yml'
-      - 'skills/research-writer/scripts/**'
-      - 'evals/windows*'
-      - 'evals/setup_windows_ssh_ci.py'
   push:
     branches: [main]
     paths:
@@ -28,8 +23,43 @@ env:
   PYTHONDONTWRITEBYTECODE: '1'
 
 jobs:
+  select-paths:
+    name: Select Windows SSH acceptance
+    if: github.event_name == 'pull_request'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 3
+    outputs:
+      applicable: ${{ steps.paths.outputs.applicable }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Select changed paths from the PR diff
+        id: paths
+        shell: bash
+        env:
+          BASE_SHA: ${{ github.event.pull_request.base.sha }}
+          HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+        run: |
+          : "${BASE_SHA:?}" "${HEAD_SHA:?}"
+          if git diff --quiet --no-ext-diff --no-renames "$BASE_SHA...$HEAD_SHA" -- \
+            ':(top,literal).github/workflows/windows-ssh-acceptance.yml' \
+            ':(top,glob)skills/research-writer/scripts/**' \
+            ':(top,glob)evals/windows*' \
+            ':(top,literal)evals/setup_windows_ssh_ci.py'; then
+            applicable=false
+          else
+            status=$?
+            if [ "$status" -ne 1 ]; then exit "$status"; fi
+            applicable=true
+          fi
+          printf 'applicable=%s\n' "$applicable" >> "$GITHUB_OUTPUT"
+
   windows-ssh:
     name: Native Windows OpenSSH loopback
+    needs: select-paths
+    if: ${{ !cancelled() && (github.event_name != 'pull_request' || (needs.select-paths.result == 'success' && needs.select-paths.outputs.applicable == 'true')) }}
     runs-on: windows-2025
     timeout-minutes: 13
     defaults:
